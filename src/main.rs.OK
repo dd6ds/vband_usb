@@ -1,0 +1,159 @@
+use std::collections::HashMap;
+use nusb::{list_devices, transfer::RequestBuffer};
+use std::error::Error;
+use tokio;
+
+// Morse code mapping: a-z, 0-9, space, comma, slash
+fn morse_map() -> HashMap<char, &'static str> {
+    [
+        ('a', ".-"), ('b', "-..."), ('c', "-.-."),
+        ('d', "-.."), ('e', "."), ('f', "..-."),
+        ('g', "--."), ('h', "...."), ('i', ".."),
+        ('j', ".---"), ('k', "-.-"), ('l', ".-.."),
+        ('m', "--"), ('n', "-."), ('o', "---"),
+        ('p', ".--."), ('q', "--.-"), ('r', ".-."),
+        ('s', "..."), ('t', "-"), ('u', "..-"),
+        ('v', "...-"), ('w', ".--"), ('x', "-..-"),
+        ('y', "-.--"), ('z', "--.."),
+        ('0', "-----"), ('1', ".----"), ('2', "..---"),
+        ('3', "...--"), ('4', "....-"), ('5', "....."),
+        ('6', "-...."), ('7', "--..."), ('8', "---.."),
+        ('9', "----."), (' ', " "), (',', "--..--"),
+        ('/', "-..-."),
+    ].iter().copied().collect()
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    println!("VBand USB CW Paddle Reader");
+    println!("==========================");
+    
+    // List all devices first for debugging
+    println!("Available USB devices:");
+    let devices: Vec<_> = list_devices()?.collect();
+    for device_info in &devices {
+        println!("VID={:04x}, PID={:04x}",
+                 device_info.vendor_id(),
+                 device_info.product_id());
+    }
+    
+    // Find and connect to VBand USB device
+    let device_info = devices.iter()
+        .find(|dev| dev.vendor_id() == 0x413d && dev.product_id() == 0x2107)
+        .ok_or("VBand device (413d:2107) not found")?;
+    
+    println!("\nConnecting to VBand device...");
+    let device = device_info.open()?;
+    
+    println!("Claiming interface 0...");
+    let interface = device.claim_interface(0)?;
+    
+    println!("\n*** CW Paddle Mode ***");
+    println!("DOT = Left paddle");
+    println!("DAH = Right paddle");
+    println!("Press Ctrl+C to exit\n");
+    
+    // Try different endpoint addresses for reading
+    let endpoints = [0x81, 0x82, 0x83, 0x84];
+    
+    for &endpoint in &endpoints {
+        println!("Trying endpoint 0x{:02x}...", endpoint);
+        
+        let buffer = RequestBuffer::new(64);
+        
+        match tokio::time::timeout(
+            tokio::time::Duration::from_secs(1),
+            interface.bulk_in(endpoint, buffer)
+        ).await {
+            Ok(completion) => {
+                match completion.status {
+                    Ok(_) if completion.data.len() > 0 => {
+                        println!("✓ Endpoint 0x{:02x} is working!\n", endpoint);
+                        read_paddle_continuously(&interface, endpoint).await?;
+                        return Ok(());
+                    }
+                    Ok(_) => {
+                        println!("  No data");
+                    }
+                    Err(e) => {
+                        println!("  Error: {:?}", e);
+                    }
+                }
+            }
+            Err(_) => {
+                println!("  Timeout");
+            }
+        }
+    }
+    
+    println!("\nNo endpoint responded. Trying continuous read on 0x81...\n");
+    read_paddle_continuously(&interface, 0x81).await?;
+    
+    Ok(())
+}
+
+async fn read_paddle_continuously(
+    interface: &nusb::Interface,
+    endpoint: u8
+) -> Result<(), Box<dyn Error>> {
+    println!("=== Reading paddle input (endpoint 0x{:02x}) ===\n", endpoint);
+    
+    let mut last_state = (false, false); // (dot, dah)
+    
+    loop {
+        let buffer = RequestBuffer::new(64);
+        let completion = interface.bulk_in(endpoint, buffer).await;
+        
+        match completion.status {
+            Ok(_) if completion.data.len() > 0 => {
+                let (dot, dah) = decode_paddle_state(&completion.data);
+                
+                // Only print when state changes
+                if (dot, dah) != last_state {
+                    print_paddle_state(dot, dah);
+                    last_state = (dot, dah);
+                }
+            }
+            Ok(_) => {
+                // Empty read
+            }
+            Err(e) => {
+                eprintln!("Read error: {:?}", e);
+                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+fn decode_paddle_state(data: &[u8]) -> (bool, bool) {
+    if data.is_empty() {
+        return (false, false);
+    }
+    
+    let byte = data[0];
+    
+    // VBand encoding:
+    // Bit 0 (0x01) = DOT paddle
+    // Bit 4 (0x10) = DAH paddle
+    let dot = byte & 0x01 != 0;
+    let dah = byte & 0x10 != 0;
+    
+    (dot, dah)
+}
+
+fn print_paddle_state(dot: bool, dah: bool) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    
+    if !dot && !dah {
+        println!("[{}ms] Released", timestamp);
+    } else {
+        print!("[{}ms] ", timestamp);
+        if dot { print!("DOT "); }
+        if dah { print!("DAH "); }
+        println!();
+    }
+}

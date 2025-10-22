@@ -1,0 +1,105 @@
+use std::collections::HashMap;
+use nusb::list_devices;
+use std::error::Error;
+use tokio;
+
+// Morse code mapping: a-z, 0-9, space, comma, slash
+fn morse_map() -> HashMap<char, &'static str> {
+    [
+        ('a', ".-"), ('b', "-..."), ('c', "-.-."),
+        ('d', "-.."), ('e', "."), ('f', "..-."),
+        ('g', "--."), ('h', "...."), ('i', ".."),
+        ('j', ".---"), ('k', "-.-"), ('l', ".-.."),
+        ('m', "--"), ('n', "-."), ('o', "---"),
+        ('p', ".--."), ('q', "--.-"), ('r', ".-."),
+        ('s', "..."), ('t', "-"), ('u', "..-"),
+        ('v', "...-"), ('w', ".--"), ('x', "-..-"),
+        ('y', "-.--"), ('z', "--.."),
+        ('0', "-----"), ('1', ".----"), ('2', "..---"),
+        ('3', "...--"), ('4', "....-"), ('5', "....."),
+        ('6', "-...."), ('7', "--..."), ('8', "---.."),
+        ('9', "----."), (' ', " "), (',', "--..--"),
+        ('/', "-..-."),
+    ].iter().copied().collect()
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let morse = morse_map();
+    
+    println!("VBand USB Morse Code Sender");
+    println!("===========================");
+    
+    // List all devices first for debugging
+    println!("Available USB devices:");
+    let devices: Vec<_> = list_devices()?.collect();
+    for device_info in &devices {
+        println!("VID={:04x}, PID={:04x}", 
+                 device_info.vendor_id(), 
+                 device_info.product_id());
+    }
+    
+    // Find and connect to VBand USB device
+    let device_info = devices.iter()
+        .find(|dev| dev.vendor_id() == 0x413d && dev.product_id() == 0x2107)
+        .ok_or("VBand device (413d:2107) not found")?;
+    
+    println!("\nConnecting to VBand device...");
+    let device = device_info.open()?;
+    let interface = device.claim_interface(0)?;
+    
+    // Example Morse string to transmit
+    let text = "sos/cq,";
+    println!("\nTransmitting: \"{}\"", text);
+    println!("Morse code conversion:");
+    
+    for c in text.chars() {
+        if let Some(code) = morse.get(&c.to_ascii_lowercase()) {
+            // Display the conversion
+            println!("{}: {}", c, code);
+            
+            // Prepare data packet for transmission
+            let mut data = Vec::new();
+            
+            // Add character identifier (optional, depends on your protocol)
+            data.push(c as u8);
+            
+            // Add morse code as bytes
+            data.extend_from_slice(code.as_bytes());
+            
+            // Ensure packet is at least 1 byte and pad to reasonable size
+            while data.len() < 8 {
+                data.push(0x00); // Padding with null bytes
+            }
+            
+            // Send to device via bulk transfer
+            // Note: Endpoint address (0x01) may need adjustment based on your device
+            match interface.bulk_out(0x01, data).await {
+                Ok(_) => println!("  -> Sent successfully"),
+                Err(e) => {
+                    println!("  -> Send failed: {}", e);
+                    // Try alternative endpoint addresses if needed
+                    match interface.bulk_out(0x02, code.as_bytes().to_vec()).await {
+                        Ok(_) => println!("  -> Sent successfully (endpoint 0x02)"),
+                        Err(e2) => println!("  -> Both endpoints failed: {} / {}", e, e2),
+                    }
+                }
+            }
+            
+            // Small delay between characters
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        } else {
+            println!("{}: [unknown character]", c);
+        }
+    }
+    
+    println!("\nTransmission complete!");
+    Ok(())
+}
+
+// Add to Cargo.toml:
+/*
+[dependencies]
+nusb = "0.1"
+tokio = { version = "1.0", features = ["full"] }
+*/
